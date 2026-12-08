@@ -1,7 +1,7 @@
 <div lang="en-GB">
 
 <p align="center">
-  <img src="assets/ytwsb-logo.png" alt="YTWSB">
+  <img src="assets/ytwsb-logo.gif" alt="YTWSB">
 </p>
 
 YTWSB downloads YouTube videos, playlists and channels on Windows. It offers SponsorBlock category selection, MP3 or Opus audio, and MP4 or HEVC in MKV video.

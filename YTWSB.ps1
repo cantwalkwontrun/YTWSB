@@ -419,6 +419,135 @@ function Write-DownloaderArtwork {
 }
 
 
+function Show-DownloaderAnimation {
+    <#
+    .SYNOPSIS
+        Play the embedded falling-block banner once in an interactive console.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param ()
+
+    if (-not $useTrueColour -or $env:NO_COLOR -or $Host.Name -ne 'ConsoleHost' -or [Console]::IsInputRedirected) {
+        return $false
+    }
+
+    if ($PSVersionTable.PSVersion -ge [version]'7.2' -and $PSStyle.OutputRendering -eq 'PlainText') {
+        return $false
+    }
+
+    $frameWidth = 64
+    $frameHeight = 22
+    $frameInterval = 40
+    $escape = [char]27
+    $compressed = $gzip = $reader = $null
+    $cursorHidden = $false
+    try {
+        $window = $Host.UI.RawUI.WindowSize
+        # Leave room for the cursor below the frame and avoid automatic line wrapping.
+        if ($window.Width -le $frameWidth -or $window.Height -le $frameHeight) {
+            return $false
+        }
+
+        # Gzip-compressed block frames generated from the static artwork with ascii.rest.
+        $packedFrames = @'
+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
+'@
+        $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($packedFrames), $false)
+        $gzip = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)
+        $reader = [IO.StreamReader]::new($gzip, [Text.Encoding]::UTF8)
+        $frames = $reader.ReadToEnd().Split([char]30)
+
+        $moveToFrame = "${escape}[$($frameHeight)F"
+        $position = ''
+        $Host.UI.Write("${escape}[?25l")
+        $cursorHidden = $true
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        for ($index = 0; $index -lt $frames.Count; $index++) {
+            $wait = $index * $frameInterval - $clock.ElapsedMilliseconds
+            if ($wait -gt 0) {
+                Start-Sleep -Milliseconds $wait
+            }
+            $currentWindow = $Host.UI.RawUI.WindowSize
+            if ($currentWindow.Width -ne $window.Width -or $currentWindow.Height -ne $window.Height) {
+                return $false
+            }
+            $Host.UI.Write($position + $frames[$index])
+            $position = $moveToFrame
+        }
+        return $true
+    } catch {
+        Write-Debug -Message "Using the static banner. $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($cursorHidden) {
+            try {
+                $Host.UI.Write("${escape}[0m${escape}[?25h")
+            } catch {
+                Write-Debug -Message "Could not restore the console cursor. $($_.Exception.Message)"
+            }
+        }
+        foreach ($stream in $reader, $gzip, $compressed) {
+            if ($null -ne $stream) {
+                $stream.Dispose()
+            }
+        }
+    }
+}
+
+
+function Get-DownloaderBannerWidth {
+    <#
+    .SYNOPSIS
+        Get the number of console columns available for the banner.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param ()
+
+    try {
+        $width = $Host.UI.RawUI.WindowSize.Width
+        if ($width -gt 0) {
+            return ($width - 1)
+        }
+    } catch {
+        Write-Debug -Message "Using the default console width. $($_.Exception.Message)"
+    }
+    return 80
+}
+
+
 function Show-DownloaderBanner {
     <#
     .SYNOPSIS
@@ -427,21 +556,18 @@ function Show-DownloaderBanner {
     [CmdletBinding()]
     param ()
 
-    $width = 80
-    try {
-        if ($Host.UI.RawUI.WindowSize.Width -gt 0) {
-            $width = $Host.UI.RawUI.WindowSize.Width - 1
-        }
-    } catch {
-        $errorRecord = $_
-        Write-Debug -Message "Using the default console width. $($errorRecord.Exception.Message)"
-    }
+    $width = Get-DownloaderBannerWidth
     $divider = '-' * [Math]::Max(11, [Math]::Min(65, $width))
     Write-UiLine -Text $divider -Colour DarkGray
     Write-UiLine
-    Write-DownloaderArtwork -Rows @(Get-DownloaderArtwork -Width $width)
-    if ($width -lt 65) {
-        Write-UiLine -Text 'YTWSB' -Colour White -Hex '#eeeeee'
+    if (-not (Show-DownloaderAnimation)) {
+        # Fit the fallback to the current window if the console resized during playback.
+        $width = Get-DownloaderBannerWidth
+        Write-DownloaderArtwork -Rows @(Get-DownloaderArtwork -Width $width)
+        if ($width -lt 65) {
+            Write-UiLine -Text 'YTWSB' -Colour White -Hex '#eeeeee'
+        }
+        $divider = '-' * [Math]::Max(11, [Math]::Min(65, $width))
     }
     Write-UiLine -Text $divider -Colour DarkGray
 }
