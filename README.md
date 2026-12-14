@@ -34,11 +34,15 @@ Get-Help .\YTWSB.ps1 -Full
 
 YTWSB uses the saved library only while that folder exists. If a drive or share goes missing, reconnect it or select **New location**.
 
+Channel and playlist downloads skip broadcasts that are live, scheduled or still being processed. Run the batch again once the replay is ready. Choose **Single** for a direct live video.
+
 Each download runs in a temporary folder on the selected drive. YTWSB ignores external yt-dlp configuration, stops on missing fragments and uses FFprobe to check the format and read the media packets before saving. Existing files are kept. Silent videos have a `[silent]` suffix and duplicate names get a number such as `(2)`. **Best available** ranks resolution before container.
 
 `-DownloadArchive` skips IDs already recorded in the file you supply. Use a different archive for each format or set of cuts you want to keep. Keep the archive and log in separate UTF-8 text files. YTWSB reserves write access to the archive during the download. If a file is saved but the archive update fails, check its entry before retrying to avoid duplicates.
 
 Use `-SponsorBlock none -MarkSponsorBlock` to mark the default categories as chapters without cutting them. A failed SponsorBlock request leaves that item available for retry. Successful items in the same batch are still saved. Check any entries created by older versions separately.
+
+When SponsorBlock removes a segment from an Opus download, YTWSB rebuilds the audio timeline at 160 kb/s to keep joins in order. If `-Mode BestAudio` selects Opus, this step uses the original audio, so allow extra temporary space. YTWSB checks for leftover media when a cut reaches the end of a file. These checks run before saving the file and updating the archive. Previously saved files stay unchanged.
 
 ## Dependencies
 

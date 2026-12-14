@@ -30,7 +30,8 @@ by channel name and @handle, falling back to the channel ID when a handle is una
 .PARAMETER DownloadType
 Auto recognises standard YouTube IDs and @handles and passes full URLs to yt-dlp.
 Single selects one video. Playlist selects the whole playlist. Channel downloads
-all available uploads, including Shorts and streams, from a channel URL, UC ID or @handle.
+available uploads, including Shorts and completed broadcasts, from a channel URL,
+UC ID or @handle. Collections skip live, upcoming and still-processing streams.
 Selected playlists use a named subfolder by default. Mixed-channel playlists are
 grouped under each item's uploader.
 .PARAMETER SponsorBlock
@@ -1662,7 +1663,11 @@ function Get-ToolPath {
             return $managedPath
         }
     }
-    $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    # PowerShell can append PATHEXT to a name that already ends in .exe.
+    # Skip double extensions such as yt-dlp.exe.cmd and try the next match.
+    $command = Get-Command -Name $Name -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and -not [IO.Path]::GetFileName($_.Source).StartsWith("$Name.", [StringComparison]::OrdinalIgnoreCase) } |
+        Select-Object -First 1
     if ($command -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
         return $command.Source
     }
@@ -3125,6 +3130,189 @@ function Assert-DownloadFile {
 }
 
 
+function Export-OpusCover {
+    <#
+    .SYNOPSIS
+        Keep Opus artwork in a Vorbis comment when remuxing with FFmpeg.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [string]$Path,
+        [string]$TemporaryPath
+    )
+
+    $json = & $ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of json $Path
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Cannot inspect the Opus cover.'
+    }
+    $picture = (ConvertFrom-Json -InputObject ($json -join [Environment]::NewLine)).streams | Select-Object -First 1
+    if (-not $picture) {
+        return
+    }
+    $mime = switch ($picture.codec_name) {
+        'mjpeg' { 'image/jpeg' }
+        'png' { 'image/png' }
+        'webp' { 'image/webp' }
+        default { throw 'Unsupported embedded Opus cover format.' }
+    }
+    $image = "$TemporaryPath.image"
+    $null = Invoke-CheckedTool -Executable $ffmpeg -Arguments @(
+        '-nostdin', '-n', '-v', 'error', '-i', $Path, '-map', '0:v:0', '-frames:v', '1', '-c:v', 'copy', '-f', 'image2pipe', $image
+    )
+    $data = [IO.File]::ReadAllBytes($image)
+    $block = [IO.MemoryStream]::new()
+    try {
+        # FLAC picture fields use network byte order. Type 3 is the front cover.
+        $fields = @(3, $mime.Length, 0, $picture.width, $picture.height, 24, 0, $data.Length)
+        for ($i = 0; $i -lt $fields.Count; $i++) {
+            $bytes = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]$fields[$i]))
+            $block.Write($bytes, 0, $bytes.Length)
+            if ($i -eq 1) {
+                $block.Write([Text.Encoding]::ASCII.GetBytes($mime), 0, $mime.Length)
+            }
+        }
+        $block.Write($data, 0, $data.Length)
+        $encoded = [Convert]::ToBase64String($block.ToArray()).Replace('=', '\=')
+    } finally {
+        $block.Dispose()
+    }
+    $tags = "$TemporaryPath.ffmeta"
+    [IO.File]::WriteAllLines($tags, [string[]]@(';FFMETADATA1', "METADATA_BLOCK_PICTURE=$encoded"), [Text.UTF8Encoding]::new($false))
+    return $tags
+}
+
+
+function Repair-SponsorBlockTiming {
+    <#
+    .SYNOPSIS
+        Correct timestamp overlaps and a fractional tail on edited, staged media.
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$Path,
+        [psobject]$Record
+    )
+
+    $cuts = @($Record.sponsorblock_chapters | Where-Object { $_.type -eq 'skip' })
+    if (-not $cuts.Count) {
+        return
+    }
+    $original = ConvertTo-ProgressNumber -Value $Record.ytwsb_duration
+    $target = [double]$Record.duration
+    # yt-dlp normalises segments at the end to YouTube's whole-second
+    # duration. Only a cut reaching that edge permits trimming a residual tail.
+    $atEnd = $original -gt 0 -and $target -gt 0 -and $target -lt $original -and
+        ($cuts | Where-Object { [Math]::Abs([double]$_.end_time - $original) -lt 0.001 })
+    $opus = [IO.Path]::GetExtension($Path) -eq '.opus'
+    $recut = $opus -and $Mode -eq 'BestAudio'
+    $trim = $false
+    if ($atEnd) {
+        $seconds = & $ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $Path
+        $length = ConvertTo-ProgressNumber -Value $seconds
+        if ($LASTEXITCODE -ne 0 -or $length -le 0) {
+            throw 'Cannot verify the SponsorBlock end time.'
+        }
+        $trim = $recut -or $length -gt ($target + 0.04)
+    }
+    $result = $Path
+    if ($trim -or $recut) {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $fixed = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Path), ([Guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Path)))
+        $options = @('-nostdin', '-y', '-v', 'error')
+        if ($recut) {
+            # The best format varies by upload. Recut from the staged source
+            # when it is Opus so overlapping Ogg timestamps cannot lose audio.
+            $originalPath = [IO.Path]::ChangeExtension($Path, 'uncut.opus')
+            if (-not [IO.File]::Exists($originalPath) -or
+                ([IO.File]::GetAttributes($originalPath) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Missing original for Opus cuts.'
+            }
+            $ranges = foreach ($cut in $cuts) {
+                $start = ConvertTo-ProgressNumber -Value $cut.start_time
+                $end = ConvertTo-ProgressNumber -Value $cut.end_time
+                if ($null -eq $start -or $start -lt 0 -or $end -le $start) {
+                    throw 'Invalid SponsorBlock interval.'
+                }
+                'between(t\,{0}\,{1})' -f $start.ToString('F6', $culture), $end.ToString('F6', $culture)
+            }
+            $filter = "aselect=not($($ranges -join '+')),asetpts=N/SR/TB"
+            $options += @('-i', $originalPath, '-i', $Path)
+            $sourceIndex = 1
+        } else {
+            $options += @('-i', $Path)
+            $sourceIndex = 0
+        }
+        $cover = if ($opus -and $Thumbnails) {
+            Export-OpusCover -Path $Path -TemporaryPath $fixed
+        }
+        if ($cover) {
+            $options += @('-f', 'ffmetadata', '-i', $cover)
+        }
+        if ($opus) {
+            $options += @('-map', '0:a:0', '-map_metadata:s:a:0', "$sourceIndex`:s:a:0", '-map_chapters', "$sourceIndex")
+            if ($cover) {
+                $options += @('-map_metadata:s:a:0', "$($sourceIndex + 1):g")
+            }
+        } else {
+            $options += @('-map', '0')
+        }
+        if ($recut) {
+            $options += @('-c:a', 'libopus', '-b:a', '160k', '-af', $filter)
+        } else {
+            $options += @('-c', 'copy')
+        }
+        $advance = if ($recut) { 0.0 } else { 0.02 }
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            $outputOptions = @()
+            if ($trim) {
+                $outputOptions += @('-t', ([Math]::Max(0.001, $target - $advance)).ToString('0.######', $culture))
+            }
+            $null = Invoke-CheckedTool -Executable $ffmpeg -Arguments ($options + $outputOptions + $fixed)
+            if ($trim) {
+                $seconds = & $ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $fixed
+                $length = ConvertTo-ProgressNumber -Value $seconds
+                if ($LASTEXITCODE -ne 0 -or $length -le 0) {
+                    throw 'Cannot verify the edited media duration.'
+                }
+                $drift = $length - $target
+                # Low frame rates and reordered video can move the last packet.
+                if ($attempt -eq 0 -and -not $opus -and $drift -gt 0.1) {
+                    $advance = [Math]::Min(0.1, $drift)
+                    continue
+                }
+                if ([Math]::Abs($drift) -gt 0.1) {
+                    throw 'The edited media did not finish at the requested SponsorBlock boundary.'
+                }
+            }
+            break
+        }
+        if ($cover) {
+            $art = & $ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 $fixed
+            if ($LASTEXITCODE -ne 0 -or -not $art) {
+                throw 'The edited Opus file lost its cover.'
+            }
+        }
+        $result = $fixed
+    }
+    if ($opus) {
+        # Windows PowerShell presents native stderr as error records.
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        $check = @('-nostdin', '-v', 'error', '-copyts', '-i', $result, '-map', '0:a:0', '-c', 'copy', '-f', 'null', '-')
+        $problems = & $ffmpeg @check 2>&1
+        if ($LASTEXITCODE -ne 0 -or $problems) {
+            throw 'The edited Opus timestamps are invalid.'
+        }
+    }
+    if ($result -ne $Path) {
+        # Both files belong to this item's validated disposable staging folder.
+        [IO.File]::Delete($Path)
+        [IO.File]::Move($result, $Path)
+    }
+}
+
+
 function Save-DownloadFile {
     <#
     .SYNOPSIS
@@ -3170,6 +3358,9 @@ function Save-DownloadFile {
                 throw 'A download subfolder redirects to another location.'
             }
         }
+    }
+    if ($State.RemoveSponsorBlock) {
+        Repair-SponsorBlockTiming -Path $file.FullName -Record $Record
     }
     Assert-DownloadFile -Path $file.FullName
     $null = [IO.Directory]::CreateDirectory($destination)
@@ -3246,6 +3437,7 @@ function Invoke-DownloadTool {
     $state = @{
         ProgressFile = $progressFile
         Stage = $null
+        RemoveSponsorBlock = '--sponsorblock-remove' -in $Arguments
         RequireSponsorBlock = '--sponsorblock-remove' -in $Arguments -or '--sponsorblock-mark' -in $Arguments
         Started = 0
         CollectionItems = 0L
@@ -3336,6 +3528,12 @@ function Invoke-DownloadTool {
                 $state.ArchiveStream = $stream
                 $copy = [IO.File]::Open($archiveCopy, 'CreateNew', 'Write', 'None')
                 try {
+                    # yt-dlp treats the UTF-8 BOM as part of the first archive ID.
+                    # Omit it only in the temporary copy read by the downloader.
+                    if ($stream.Length -lt 3 -or $stream.ReadByte() -ne 0xEF -or
+                        $stream.ReadByte() -ne 0xBB -or $stream.ReadByte() -ne 0xBF) {
+                        $stream.Position = 0
+                    }
                     $stream.CopyTo($copy)
                 } finally {
                     $copy.Dispose()
@@ -3348,7 +3546,7 @@ function Invoke-DownloadTool {
                 }
                 $nativeArguments[$archiveIndex + 1] = ConvertTo-YtDlpPath -Path $archiveCopy
             }
-            $saved = 'after_move:YTWSB_SAVED|%(.{id,filepath,extractor_key,sponsorblock_chapters})j'
+            $saved = 'after_move:YTWSB_SAVED|%(.{id,filepath,extractor_key,sponsorblock_chapters,ytwsb_duration,duration})j'
             $nativeArguments = @('--print', $saved) + $nativeArguments
         }
         $exitCode = Invoke-DownloaderProcess -Executable $Executable -Arguments $nativeArguments -State $state
@@ -3580,6 +3778,14 @@ function Get-DownloadArgument {
     $arguments = @('--ignore-config', '--no-simulate', '--abort-on-unavailable-fragments', '--no-overwrites',
         $playlistOption, '--windows-filenames', '--ffmpeg-location', (ConvertTo-YtDlpPath -Path $FFmpegPath),
         '--js-runtimes', $Runtime)
+    if ($DownloadType -ne 'Single') {
+        # In Auto, allow direct video requests while filtering individual playlist entries.
+        $complete = 'live_status !=? is_live & live_status !=? is_upcoming & live_status !=? post_live'
+        $arguments += @('--match-filters', $complete)
+        if ($DownloadType -eq 'Auto') {
+            $arguments += @('--match-filters', '!playlist_id')
+        }
+    }
     if ($Mode -in @('MP3', 'Opus', 'BestAudio')) {
         $format = 'bestaudio/best'
         $codec = 'best'
@@ -3641,7 +3847,19 @@ function Get-DownloadArgument {
         } else {
             $SponsorBlock
         }
+        $arguments += @('--parse-metadata', 'after_filter:%(duration)s:%(ytwsb_duration)s')
         $arguments += @('--sponsorblock-remove', $categories)
+        if ($Mode -eq 'BestAudio') {
+            # Keep only in per-item staging, in case the selected format needs recutting.
+            $arguments += '--keep-video'
+        }
+        if ($Mode -eq 'Opus') {
+            # Drop seek preroll before rebuilding one continuous Opus timeline.
+            # ModifyChapters runs this only when it actually cuts the file.
+            $arguments += @('--postprocessor-args', 'ModifyChapters+ffmpeg_i:-segment_time_metadata 1')
+            $filter = 'aselect=concatdec_select,asetpts=N/SR/TB'
+            $arguments += @('--postprocessor-args', "ModifyChapters+ffmpeg_o:-c:a libopus -b:a 160k -af $filter")
+        }
         if ($MarkSponsorBlock) {
             $arguments += @('--sponsorblock-mark', $categories)
         }
