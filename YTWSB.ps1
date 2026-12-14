@@ -61,9 +61,9 @@ Save and embed thumbnails where the output format supports it.
 .PARAMETER WriteInfoJson
 Save yt-dlp metadata as a separate JSON file.
 .PARAMETER Log
-Save a PowerShell transcript beneath the output folder. Add -Verbose for routine yt-dlp messages.
+Save a summary in the current user's local YTWSB logs folder. Add -Verbose for console details.
 .PARAMETER LogPath
-Use a specific file for the PowerShell transcript.
+Write the same summary to a specific file. URLs, paths and command lines are omitted.
 .PARAMETER SkipDependencyUpdate
 Skip dependency checks/updates and use existing tools on PATH. Useful when offline.
 .INPUTS
@@ -794,8 +794,14 @@ function Read-DownloadMode {
     [OutputType([string])]
     param (
         # Resume at the audio format menu.
-        [switch]$ReturnToAudio
+        [switch]$ReturnToAudio,
+
+        # Honour a video encoder selected on the command line.
+        [string]$FixedProfile
     )
+
+    $allowSilent = $FixedProfile -ne 'VP9AAC'
+    $allowAudio = $FixedProfile -notin @('HEVC', 'VP9AAC')
 
     while ($true) {
         if ($ReturnToAudio) {
@@ -804,8 +810,14 @@ function Read-DownloadMode {
         } else {
             Write-UiLine
             Write-UiLine -Text 'Media to download' -Colour Cyan
-            Write-UiLine -Text '  1. Video only (no audio)' -Colour White
-            Write-UiLine -Text '  2. Audio only (MP3 or Opus)' -Colour White
+            if ($allowSilent) {
+                Write-UiLine -Text '  1. Video only (no audio)' -Colour White
+            }
+            if ($allowAudio) {
+                Write-UiLine -Text '  2. Audio only (MP3 or Opus)' -Colour White
+            } else {
+                Write-UiLine -Text "  Selected video profile is $FixedProfile." -Colour Cyan
+            }
             Write-UiLine -Text '  3. Video with audio [default]' -Colour White
             Write-UiLine -Text '  B. Back   Q. Exit' -Colour Yellow
             $choice = Read-UiInput -Prompt 'Choose media [3]'
@@ -815,7 +827,10 @@ function Read-DownloadMode {
         }
         switch ($choice) {
             '1' {
-                return 'VideoOnly'
+                if ($allowSilent) {
+                    return 'VideoOnly'
+                }
+                Write-Warning -Message "$FixedProfile requires video with audio. Choose 3 or go back."
             }
             '3' {
                 return 'Video'
@@ -836,6 +851,10 @@ function Read-DownloadMode {
                 return 'Back'
             }
             '2' {
+                if (-not $allowAudio) {
+                    Write-Warning -Message "$FixedProfile requires video. Choose a listed option or go back."
+                    break
+                }
                 while ($true) {
                     Write-UiLine -Text 'Audio format' -Colour Cyan
                     Write-UiLine -Text '  1. MP3 [default; widest compatibility]' -Colour White
@@ -858,7 +877,7 @@ function Read-DownloadMode {
                 }
             }
             default {
-                Write-Warning -Message 'Choose 1, 2 or 3.'
+                Write-Warning -Message 'Choose one of the listed media options.'
             }
         }
     }
@@ -1078,13 +1097,19 @@ function Read-DownloadSelection {
     $selectedResolution = $Resolution
     $selectedPolicy = $SponsorBlock
     $selectedCategories = @($SponsorBlockCategories)
+    if (-not $ChooseSponsorBlock -and $selectedPolicy -eq 'some' -and
+        -not $restartParameters.ContainsKey('SponsorBlockCategories')) {
+        # A previous menu answer applies to that download only.
+        $selectedCategories = @()
+    }
+    $fixedProfile = if (-not $ChooseVideoOutput) { $VideoProfile }
     $returnToAudio = $false
     $step = 'Mode'
     :selection while ($true) {
         switch ($step) {
             'Mode' {
                 if ($ChooseMode) {
-                    $selectedMode = Read-DownloadMode -ReturnToAudio:$returnToAudio
+                    $selectedMode = Read-DownloadMode -ReturnToAudio:$returnToAudio -FixedProfile $fixedProfile
                     $returnToAudio = $false
                     if (-not $selectedMode) {
                         return $null
@@ -1220,10 +1245,11 @@ function Read-DownloadSetup {
     $selectedType = $DownloadType
     $returnToUrl = $false
     $folder = $SavedFolder
+    $location = @{}
     $readFolder = $ChooseFolder
     while ($true) {
         if ($readFolder) {
-            $folder = Read-DownloadLocation -CurrentFolder $folder
+            $folder = Read-DownloadLocation -CurrentFolder $folder -Selection $location
             if (-not $folder) {
                 return $null
             }
@@ -1259,7 +1285,7 @@ function Read-DownloadSetup {
             $returnToUrl = $true
             continue
         }
-        $selection | Add-Member -NotePropertyMembers @{ Type = $selectedType; Urls = $request.Urls; Folder = $folder }
+        $selection | Add-Member -NotePropertyMembers @{ Type = $selectedType; Urls = $request.Urls; Folder = $folder; NewParent = $location.Parent }
         return $selection
     }
 }
@@ -1336,7 +1362,7 @@ function Get-SavedDownloadFolder {
 function Test-DownloadFolderAvailable {
     <#
     .SYNOPSIS
-        Check whether a saved library exists or can be recreated beneath its original parent.
+        Require the actual saved library, including when its parent is an empty mount point.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -1345,9 +1371,7 @@ function Test-DownloadFolderAvailable {
         [string]$Folder
     )
 
-    $directory = [IO.DirectoryInfo]::new($Folder)
-    $directory.Exists -or
-        ($null -ne $directory.Parent -and $directory.Parent.Exists -and -not [IO.File]::Exists($Folder))
+    [IO.Directory]::Exists($Folder)
 }
 
 
@@ -1464,7 +1488,9 @@ function Read-DownloadLocation {
     [OutputType([string])]
     param (
         # The saved or currently selected library root.
-        [string]$CurrentFolder
+        [string]$CurrentFolder,
+        # Track a new, explicitly chosen parent until the user confirms the setup.
+        [hashtable]$Selection = @{}
     )
 
     $startFolder = [Environment]::GetFolderPath('Desktop')
@@ -1484,7 +1510,9 @@ function Read-DownloadLocation {
                 return
             }
             if ($answer -in @('', '1', 'd', 'default')) {
-                if (Test-DownloadFolderAvailable -Folder $CurrentFolder) {
+                $pending = $Selection.Parent -and [IO.Directory]::Exists($Selection.Parent) -and
+                    $CurrentFolder -eq [IO.Path]::Combine($Selection.Parent, 'YTWSB') -and -not [IO.File]::Exists($CurrentFolder)
+                if ($pending -or (Test-DownloadFolderAvailable -Folder $CurrentFolder)) {
                     return $CurrentFolder
                 }
                 Write-Warning -Message 'That location is unavailable. Reconnect the drive or choose New location.'
@@ -1544,6 +1572,7 @@ function Read-DownloadLocation {
             Write-Warning -Message "A file already uses the name '$root'. Choose another folder."
             continue
         }
+        $Selection.Parent = if (-not [IO.Directory]::Exists($root)) { $directory.FullName }
         Write-UiLine -Text "Download folder  $root"
         return $root
     }
@@ -2478,6 +2507,10 @@ function Read-CollectionProgress {
         if ($fields[0] -in @('playlist', 'multi_video')) {
             return
         }
+        $count = 0L
+        if ([long]::TryParse($fields[1], [ref]$count) -and $count -ge 0) {
+            $State.CollectionItems += $count
+        }
         $key = if ($item.webpage_url) { $item.webpage_url } else { $item.id }
         $title = $item.title
     } else {
@@ -2585,6 +2618,7 @@ function Write-DownloadToolLine {
     )
 
     if ($Line.StartsWith('YTWSB_ITEM|')) {
+        $State.Started++
         Read-CollectionProgress -State $State -Record $Line.Substring(11)
         return
     }
@@ -2909,6 +2943,14 @@ function Invoke-DownloaderProcess {
                                 Write-Debug -Message 'yt-dlp returned unreadable channel metadata.'
                             }
                         }
+                    } elseif ($line.StartsWith('YTWSB_SAVED|')) {
+                        try {
+                            $record = ConvertFrom-Json -InputObject $line.Substring(12) -ErrorAction Stop
+                            Save-DownloadFile -Record $record -State $State
+                        } catch {
+                            $State.Rejected++
+                            Write-Warning -Message "Could not finish this download. $($_.Exception.Message)"
+                        }
                     } else {
                         Write-DownloadToolLine -Line $line -State $State
                     }
@@ -2975,6 +3017,197 @@ function Invoke-DownloaderProcess {
 }
 
 
+function Write-DownloadLog {
+    <#
+    .SYNOPSIS
+        Record only application-defined events and counts, without host or command details.
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$Message
+    )
+
+    if ($summaryLog) {
+        $line = '{0:u}  {1}' -f [datetime]::UtcNow, $Message
+        try {
+            [IO.File]::AppendAllText($summaryLog, $line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        } catch {
+            Write-Warning -Message 'Could not write the session log. Check the log folder and permissions.'
+        }
+    }
+}
+
+
+function Assert-DownloadTextPath {
+    <#
+    .SYNOPSIS
+        Keep logs and download archives separate from inputs and media.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Path,
+        [string[]]$Reserved
+    )
+
+    if ($Path -in $Reserved -or [IO.Directory]::Exists($Path) -or
+        $Path -match '\.(mp[34]|m4[av]|mkv|webm|ogg|opus|aac|flac|wav|mov|avi|exe|ps1|cmd|bat|dll|jpg|jpeg|png|webp|avif|srt|vtt|info\.json)[. ]*$') {
+        throw "Choose a separate text file for each archive and log. Cannot use '$Path'."
+    }
+    if ([IO.File]::Exists($Path)) {
+        if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Choose a regular text file instead of a link for '$Path'."
+        }
+        $stream = [IO.File]::OpenRead($Path)
+        try {
+            $buffer = [byte[]]::new(4096)
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            $decoder = [Text.UTF8Encoding]::new($false, $true).GetDecoder()
+            $null = $decoder.GetCharCount($buffer, 0, $count, $stream.Position -eq $stream.Length)
+            if ([Array]::IndexOf($buffer, [byte]0, 0, $count) -ge 0) {
+                throw "Expected a UTF-8 text file for '$Path'."
+            }
+        } catch [Text.DecoderFallbackException] {
+            throw "Expected a UTF-8 text file for '$Path'."
+        } finally {
+            $stream.Dispose()
+        }
+    }
+}
+
+
+function Assert-DownloadFile {
+    <#
+    .SYNOPSIS
+        Verify streams and output format before publishing or recording a download.
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$Path
+    )
+
+    $fields = 'stream=codec_type,codec_name,width,height,nb_read_packets:stream_disposition=attached_pic:format=format_name'
+    try {
+        $data = & $ffprobe -v error -count_packets -show_entries $fields -of json $Path 2>&1
+    } catch {
+        # Windows PowerShell can throw on the first line of native stderr.
+        throw "FFprobe could not read the downloaded file. $($_.Exception.Message)"
+    }
+    if ($LASTEXITCODE -ne 0 -or ($data | Where-Object { $_ -is [Management.Automation.ErrorRecord] })) {
+        throw 'FFprobe could not read the downloaded file.'
+    }
+    $info = ConvertFrom-Json -InputObject ($data -join [Environment]::NewLine) -ErrorAction Stop
+    $video = @($info.streams | Where-Object { $_.codec_type -eq 'video' -and -not $_.disposition.attached_pic })
+    $audio = @($info.streams | Where-Object { $_.codec_type -eq 'audio' -and $_.codec_name })
+    $extension = [IO.Path]::GetExtension($Path)
+    if ($Mode -ne 'VideoOnly' -and (-not $audio.Count -or [long]$audio[0].nb_read_packets -lt 1)) {
+        throw 'The file has no readable audio track.'
+    }
+    if ($Mode -in @('MP3', 'Opus', 'BestAudio')) {
+        $container = $info.format.format_name -split ','
+        if ($video.Count -or ($Mode -eq 'MP3' -and 'mp3' -notin $container) -or
+            ($Mode -eq 'Opus' -and 'ogg' -notin $container) -or ($Mode -ne 'BestAudio' -and
+                ($audio[0].codec_name -ne $Mode -or $extension -ne ".$Mode"))) {
+            throw 'The file does not match the requested audio format.'
+        }
+        return
+    }
+    $container = if ($VideoFormat -eq 'MP4') { 'mp4' } else { 'matroska' }
+    if ($extension -ne ".$VideoFormat" -or $container -notin ($info.format.format_name -split ',') -or
+        -not $video.Count -or -not $video[0].codec_name -or [long]$video[0].nb_read_packets -lt 1 -or
+        $video[0].width -lt 1 -or $video[0].height -lt 1 -or
+        ($Mode -eq 'VideoOnly' -and $audio.Count) -or
+        ($VideoProfile -eq 'HEVC' -and $video[0].codec_name -ne 'hevc') -or
+        ($VideoProfile -eq 'VP9AAC' -and $video[0].codec_name -ne 'vp9') -or
+        ($VideoProfile -ne 'Best' -and $Mode -ne 'VideoOnly' -and $audio[0].codec_name -ne 'aac')) {
+        throw 'The file does not match the requested video and audio settings.'
+    }
+}
+
+
+function Save-DownloadFile {
+    <#
+    .SYNOPSIS
+        Publish a verified item and its sidecars without changing existing files.
+    #>
+    [CmdletBinding()]
+    param (
+        [psobject]$Record,
+        [hashtable]$State
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Record.id) -or $Record.id -match '[\r\n]' -or
+        [string]::IsNullOrWhiteSpace($Record.extractor_key) -or $Record.extractor_key -match '\s') {
+        throw 'Missing or invalid download identity.'
+    }
+    # A failed preprocessing request still produces an after_move event in yt-dlp.
+    # A successful request with no matching segments has an empty chapters array.
+    if ($State.RequireSponsorBlock -and $Record.extractor_key -eq 'Youtube' -and
+        $null -eq $Record.sponsorblock_chapters) {
+        throw 'SponsorBlock could not be verified. Retry this item later.'
+    }
+    $file = [IO.FileInfo]::new($Record.filepath)
+    $prefix = $State.Stage + [IO.Path]::DirectorySeparatorChar
+    if (-not $file.Exists -or -not $file.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The reported file is missing or outside the temporary download folder.'
+    }
+    $parts = $file.DirectoryName.Substring($prefix.Length).Split([IO.Path]::DirectorySeparatorChar)
+    if ($parts.Count -lt 3 -or $parts[0] -notmatch '^\d+$') {
+        throw 'Unexpected download folder structure.'
+    }
+    $source = $State.Stage
+    $destination = $OutputPath
+    for ($index = 0; $index -lt $parts.Count; $index++) {
+        $source = [IO.Path]::Combine($source, $parts[$index])
+        if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Refusing a redirected staging directory.'
+        }
+        if ($index -gt 0) {
+            $destination = [IO.Path]::Combine($destination, $parts[$index])
+            if ([IO.Directory]::Exists($destination) -and
+                ([IO.File]::GetAttributes($destination) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'A download subfolder redirects to another location.'
+            }
+        }
+    }
+    Assert-DownloadFile -Path $file.FullName
+    $null = [IO.Directory]::CreateDirectory($destination)
+    $stem = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+    $files = @($file) + @($file.Directory.GetFiles() | Where-Object {
+            $_.Name -ne $file.Name -and $_.Name.StartsWith("$stem.", [StringComparison]::OrdinalIgnoreCase) -and
+            $_.Name -match '\.(?:info\.json|srt|vtt|ass|ttml|srv[123]|json3|jpg|jpeg|png|webp|avif)$' -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        })
+    $variant = if ($Mode -eq 'VideoOnly') { "$stem [silent]" } else { $stem }
+    $number = 1
+    do {
+        $name = if ($number -eq 1) { $variant } else { "$variant ($number)" }
+        $targets = @($files | ForEach-Object { [IO.Path]::Combine($destination, $name + $_.Name.Substring($stem.Length)) })
+        $number++
+    } while ($targets | Where-Object { [IO.File]::Exists($_) -or [IO.Directory]::Exists($_) })
+    # Publish sidecars first so a failed move cannot leave an unrecorded media file.
+    for ($index = $files.Count - 1; $index -ge 0; $index--) {
+        [IO.File]::Move($files[$index].FullName, $targets[$index])
+    }
+    $State.Saved++
+    if ($State.ArchiveStream) {
+        $archiveId = $Record.extractor_key.ToLowerInvariant() + ' ' + $Record.id
+        $line = $State.ArchiveSeparator + $archiveId + [Environment]::NewLine
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($line)
+            $State.ArchiveStream.Write($bytes, 0, $bytes.Length)
+            $State.ArchiveStream.Flush($true)
+            $State.ArchiveSeparator = ''
+        } catch {
+            $State.ArchiveErrors++
+            $State.ArchiveSeparator = [Environment]::NewLine
+            Write-Warning -Message "File saved, but the archive could not be updated for '$archiveId'. Check the archive before retrying. $($_.Exception.Message)"
+        }
+    }
+}
+
+
 function Invoke-DownloadTool {
     <#
     .SYNOPSIS
@@ -3009,8 +3242,18 @@ function Invoke-DownloadTool {
     $tempDirectory = Join-Path -Path ([IO.Path]::GetTempPath()) -ChildPath ('ytwsb-progress-' + [Guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($tempDirectory)
     $progressFile = Join-Path -Path $tempDirectory -ChildPath 'ffmpeg.progress'
+    $archiveCopy = [IO.Path]::Combine($tempDirectory, 'archive.txt')
     $state = @{
         ProgressFile = $progressFile
+        Stage = $null
+        RequireSponsorBlock = '--sponsorblock-remove' -in $Arguments -or '--sponsorblock-mark' -in $Arguments
+        Started = 0
+        CollectionItems = 0L
+        Saved = 0
+        Rejected = 0
+        ArchiveSeparator = ''
+        ArchiveStream = $null
+        ArchiveErrors = 0
         Phase = $null
         PlaylistLabel = ''
         CurrentItem = ''
@@ -3057,7 +3300,7 @@ function Invoke-DownloadTool {
         }
         foreach ($url in $ChannelUrls) {
             $state.Inventory = $null
-            $inspect = @('--quiet', '--simulate', '--flat-playlist', '--no-lazy-playlist', '--no-exec',
+            $inspect = @('--ignore-config', '--quiet', '--simulate', '--flat-playlist', '--no-lazy-playlist', '--no-exec',
                 '--no-download-archive', '--no-match-filters', '--no-break-match-filters', '--no-batch-file',
                 '--no-progress', '--dump-single-json', '--encoding', 'utf-8', '--', $url)
             $code = Invoke-DownloaderProcess -Executable $Executable -Arguments $inspect -State $state -ReadInventory
@@ -3071,10 +3314,79 @@ function Invoke-DownloadTool {
         }
         $state.Inventory = $null
         $nativeArguments = @(Get-ProgressArgument -Arguments $Arguments -ProgressFile $progressFile)
+        $pathsIndex = [Array]::IndexOf($nativeArguments, '--paths')
+        $templateIndex = [Array]::IndexOf($nativeArguments, '--output')
+        if ($pathsIndex -ge 0 -and $templateIndex -ge 0) {
+            if (-not [IO.Directory]::Exists($OutputPath)) {
+                throw 'The download folder is unavailable. Reconnect the drive or choose a new folder.'
+            }
+            $stageName = '.ytwsb-' + [Guid]::NewGuid().ToString('N')
+            $stagePath = [IO.Path]::Combine($OutputPath, $stageName)
+            if ([IO.Directory]::Exists($stagePath)) {
+                throw 'The temporary download folder already exists.'
+            }
+            $state.Stage = [IO.Directory]::CreateDirectory($stagePath).FullName
+            $nativeArguments[$pathsIndex + 1] = ConvertTo-YtDlpPath -Path $state.Stage
+            $nativeArguments[$templateIndex + 1] = '%(autonumber)05d/' + $nativeArguments[$templateIndex + 1]
+            $archiveIndex = [Array]::IndexOf($nativeArguments, '--download-archive')
+            if ($archiveIndex -ge 0) {
+                # yt-dlp may record an ID even when post-processing fails. Give it a disposable copy.
+                # Reserve write access before publishing anything, and keep the copy off shared drives.
+                $stream = [IO.File]::Open($DownloadArchive, 'OpenOrCreate', 'ReadWrite', 'Read')
+                $state.ArchiveStream = $stream
+                $copy = [IO.File]::Open($archiveCopy, 'CreateNew', 'Write', 'None')
+                try {
+                    $stream.CopyTo($copy)
+                } finally {
+                    $copy.Dispose()
+                }
+                if ($stream.Length -gt 0) {
+                    $stream.Position = $stream.Length - 1
+                    if ($stream.ReadByte() -ne 10) {
+                        $state.ArchiveSeparator = [Environment]::NewLine
+                    }
+                }
+                $nativeArguments[$archiveIndex + 1] = ConvertTo-YtDlpPath -Path $archiveCopy
+            }
+            $saved = 'after_move:YTWSB_SAVED|%(.{id,filepath,extractor_key,sponsorblock_chapters})j'
+            $nativeArguments = @('--print', $saved) + $nativeArguments
+        }
         $exitCode = Invoke-DownloaderProcess -Executable $Executable -Arguments $nativeArguments -State $state
+        $expected = if ($DownloadType -eq 'Single') { $downloadUrls.Count } else { $state.CollectionItems }
+        $attempted = $state.Started
+        if ($DownloadType -eq 'Single' -and -not $DownloadArchive -and $exitCode -eq 0) {
+            # A successful process alone is insufficient evidence of a saved single video.
+            $attempted = [Math]::Max([int]$attempted, [int]$expected)
+        }
+        $unfinished = [Math]::Max(0, [int]($attempted - $state.Saved - $state.Rejected))
+        if ($exitCode -eq 0 -and ($state.Rejected -or $unfinished -or $state.ArchiveErrors)) {
+            $exitCode = 1
+        }
         $global:LASTEXITCODE = $exitCode
+        $result = "Saved $($state.Saved)"
+        if ($state.ArchiveErrors) {
+            $result += ", archive errors $($state.ArchiveErrors)"
+        }
+        if ($state.Rejected) {
+            $result += ", rejected $($state.Rejected)"
+        }
+        if ($unfinished) {
+            $result += ", unfinished $unfinished"
+        }
+        if ($exitCode -eq 0 -and $expected -gt $state.Started) {
+            $result += ", skipped $($expected - $state.Started)"
+        }
+        Write-DownloadLog -Message "$result, exit code $exitCode"
+        if ($exitCode -ne 0) {
+            Write-UiLine -Text $result -Colour Yellow
+        } elseif ($state.Saved -gt 0) {
+            Write-UiLine -Text "$result. Download folder  $OutputPath" -Colour Green
+        } else {
+            $reason = if ($expected -gt 0) { "Skipped $expected." } else { 'Check for archived or unavailable items.' }
+            Write-UiLine -Text "No new files saved. $reason" -Colour Yellow
+        }
         if ($exitCode -notin @(0, 130)) {
-            throw "$(Split-Path -Leaf -Path $Executable) failed (exit code '$exitCode'). Check the output above."
+            throw "Download or verification failed (exit code '$exitCode'). Check the output above."
         }
         return $exitCode
     } finally {
@@ -3100,10 +3412,31 @@ function Invoke-DownloadTool {
                 }
             } finally {
                 try {
+                    if ($state.ArchiveStream) {
+                        $state.ArchiveStream.Dispose()
+                    }
+                } catch [IO.IOException] {
+                    Write-Warning -Message "Could not close the download archive. $($_.Exception.Message)"
+                }
+                try {
+                    if ($state.Stage) {
+                        $stage = [IO.DirectoryInfo]::new($state.Stage)
+                        $root = [IO.DirectoryInfo]::new($OutputPath).FullName.TrimEnd('\')
+                        if ($stage.Exists -and $stage.Parent.FullName.TrimEnd('\') -eq $root -and
+                            $stage.Name -ceq $stageName -and $stage.Name -cmatch '^\.ytwsb-[0-9a-f]{32}$' -and
+                            -not ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                            $stage.Delete($true)
+                        }
+                    }
+                } catch [IO.IOException], [UnauthorizedAccessException] {
+                    Write-Warning -Message "Could not remove the staging folder. $($_.Exception.Message)"
+                }
+                try {
+                    [IO.File]::Delete($archiveCopy)
                     [IO.File]::Delete($progressFile)
                     [IO.Directory]::Delete($tempDirectory, $false)
                 } catch [IO.IOException], [UnauthorizedAccessException] {
-                    Write-Warning -Message "Could not remove temporary progress data in '$tempDirectory'. $($_.Exception.Message)"
+                    Write-Warning -Message "Could not remove temporary download data. $($_.Exception.Message)"
                 }
             }
         }
@@ -3244,66 +3577,63 @@ function Get-DownloadArgument {
     } else {
         '--yes-playlist'
     }
-    $arguments = @($playlistOption, '--windows-filenames', '--ffmpeg-location', (ConvertTo-YtDlpPath -Path $FFmpegPath),
+    $arguments = @('--ignore-config', '--no-simulate', '--abort-on-unavailable-fragments', '--no-overwrites',
+        $playlistOption, '--windows-filenames', '--ffmpeg-location', (ConvertTo-YtDlpPath -Path $FFmpegPath),
         '--js-runtimes', $Runtime)
-    if ($VideoProfile -eq 'HEVC') {
-        # Keep the input/intermediate outside MKV so VideoConvertor cannot skip the encode.
-        $format = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/' +
-        'bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=mp4]/best[ext=webm]'
-        $encoder = 'VideoConvertor+ffmpeg_o:-c:v libx265 -preset medium -crf 22 -c:a aac -b:a 192k'
-        if ($Mode -eq 'VideoOnly') {
-            $format = 'bestvideo[ext=mp4]/bestvideo[ext=webm]'
-            $encoder = 'VideoConvertor+ffmpeg_o:-c:v libx265 -preset medium -crf 22 -an'
-        } else {
-            $arguments += @('--merge-output-format', 'mp4')
+    if ($Mode -in @('MP3', 'Opus', 'BestAudio')) {
+        $format = 'bestaudio/best'
+        $codec = 'best'
+        $quality = '0'
+        if ($Mode -eq 'MP3') {
+            $codec = 'mp3'
+        } elseif ($Mode -eq 'Opus') {
+            $codec = 'opus'
+            $quality = '160K'
+            $format = 'bestaudio[acodec=opus]/bestaudio/best'
         }
-        $arguments += @('--recode-video', 'mkv', '--postprocessor-args', $encoder)
+        $arguments += @('--extract-audio', '--audio-format', $codec, '--audio-quality', $quality)
     } else {
-        switch ($Mode) {
-            { $_ -in @('Video', 'Both') } {
-                if ($VideoProfile -eq 'VP9AAC') {
-                    # A non-MKV intermediate makes VideoConvertor run even for VP9 sources.
-                    # Scope encoder options to that step; merging, cuts and tags use their defaults.
-                    $format = 'bestvideo[vcodec^=vp9][ext=webm]+bestaudio[ext=m4a]/' +
-                    'bestvideo[vcodec^=vp9][ext=webm]+bestaudio[ext=webm]/' +
-                    'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best[ext=webm]'
-                    $arguments += @('--merge-output-format', 'mp4', '--recode-video', 'mkv',
-                        '--postprocessor-args', 'VideoConvertor+ffmpeg_o:-c:v libvpx-vp9 -crf 18 -b:v 0 -c:a aac')
-                } else {
-                    $format = 'bestvideo+bestaudio/best'
-                    if ($VideoFormat -eq 'MP4') {
-                        $format = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-                    }
-                    $container = $VideoFormat.ToLowerInvariant()
-                    $arguments += @('--merge-output-format', $container, '--remux-video', $container)
+        # Rank resolution before container across MP4 and WebM, including unrestricted Best.
+        $sort = if ($Resolution -and $Resolution -ne 'Best') { "res:$Resolution" } else { 'res' }
+        $arguments += @('--format-sort-force', '--format-sort', "$sort,ext:mp4:m4a")
+        $video = if ($Mode -eq 'VideoOnly') { 'bestvideo' } else { 'bestvideo*' }
+        $audio = 'bestaudio'
+        $combined = 'best'
+        $container = $VideoFormat.ToLowerInvariant()
+        if ($VideoProfile -ne 'Best') {
+            # Keep sources and merged intermediates outside MKV so VideoConvertor always encodes.
+            $video += "[ext~='^(mp4|webm)$']"
+            $audio += "[ext~='^(m4a|webm)$']"
+            $combined += "[ext~='^(mp4|webm)$']"
+            $container = 'mp4'
+        }
+        $format = $video
+        if ($Mode -ne 'VideoOnly') {
+            $format = "$video+$audio/$combined"
+            $arguments += @('--merge-output-format', $container)
+        }
+        if ($VideoProfile -eq 'Best') {
+            $arguments += @('--remux-video', $container)
+        } else {
+            $encoder = 'VideoConvertor+ffmpeg_o:-c:v libx265 -preset medium -crf 22'
+            if ($VideoProfile -eq 'VP9AAC') {
+                $encoder = 'VideoConvertor+ffmpeg_o:-c:v libvpx-vp9 -crf 18 -b:v 0 -c:a aac'
+                if ($Resolution -eq 'Best') {
+                    $format = "bestvideo[vcodec^=vp9][ext=webm]+$audio/$format"
                 }
+            } elseif ($Mode -eq 'VideoOnly') {
+                $encoder += ' -an'
+            } else {
+                $encoder += ' -c:a aac -b:a 192k'
             }
-            'VideoOnly' {
-                # Do not fall back to combined formats: the selected output must have no audio.
-                $format = 'bestvideo'
-                if ($VideoFormat -eq 'MP4') {
-                    $format = 'bestvideo[ext=mp4]/bestvideo'
-                }
-                $arguments += @('--remux-video', $VideoFormat.ToLowerInvariant())
-            }
-            'MP3' {
-                $format = 'bestaudio/best'
-                $arguments += @('--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0')
-            }
-            'Opus' {
-                $format = 'bestaudio[acodec=opus]/bestaudio/best'
-                $arguments += @('--extract-audio', '--audio-format', 'opus', '--audio-quality', '160K')
-            }
-            'BestAudio' {
-                $format = 'bestaudio/best'
-                $arguments += @('--extract-audio', '--audio-format', 'best', '--audio-quality', '0')
-            }
+            $arguments += @('--recode-video', 'mkv', '--postprocessor-args', $encoder)
         }
     }
     if ($SponsorBlock -eq 'none') {
-        $arguments += '--no-sponsorblock'
         if ($MarkSponsorBlock) {
             $arguments += @('--sponsorblock-mark', 'default')
+        } else {
+            $arguments += '--no-sponsorblock'
         }
     } else {
         $categories = if ($SponsorBlock -eq 'some') {
@@ -3360,28 +3690,6 @@ function Get-DownloadArgument {
         }
     }
     $template += '%(title)s [%(id)s].%(ext)s'
-    if ($Resolution -and $Resolution -ne 'Best' -and $Mode -in @('Video', 'Both', 'VideoOnly')) {
-        $arguments += @('--format-sort-force', '--format-sort', "res:$Resolution,ext:mp4:m4a")
-        # Sort across containers before choosing a format so a lower resolution
-        # MP4 cannot hide a higher resolution WebM within the selected limit.
-        $video = if ($Mode -eq 'VideoOnly') {
-            'bestvideo'
-        } else {
-            'bestvideo*'
-        }
-        $audio = 'bestaudio'
-        $combined = 'best'
-        if ($VideoProfile -ne 'Best') {
-            $video += "[ext~='^(mp4|webm)$']"
-            $audio += "[ext~='^(m4a|webm)$']"
-            $combined += "[ext~='^(mp4|webm)$']"
-        }
-        $format = if ($Mode -eq 'VideoOnly') {
-            $video
-        } else {
-            "$video+$audio/$combined"
-        }
-    }
     $arguments += @('--format', $format)
     $arguments += @('--paths', (ConvertTo-YtDlpPath -Path $OutputPath), '--output', $template)
     if ($BatchFile) {
@@ -3433,13 +3741,15 @@ if (-not $interactive) {
 Assert-DownloadSelection -AllowCategoryPrompt:$interactive
 $settingsFile = $null
 $savedFolder = $null
+$localData = $env:LOCALAPPDATA
+if (-not $localData) {
+    $localData = [Environment]::GetFolderPath('LocalApplicationData')
+}
+if ($localData) {
+    $settingsFile = [IO.Path]::Combine($localData, 'YTWSB', 'download-folder.txt')
+}
 if (-not $hasOutputOverride) {
-    $localData = $env:LOCALAPPDATA
-    if (-not $localData) {
-        $localData = [Environment]::GetFolderPath('LocalApplicationData')
-    }
-    if ($localData) {
-        $settingsFile = [IO.Path]::Combine($localData, 'YTWSB', 'download-folder.txt')
+    if ($settingsFile) {
         try {
             $savedFolder = Get-SavedDownloadFolder -SettingsFile $settingsFile
         } catch {
@@ -3471,7 +3781,7 @@ if ($interactive) {
     Show-DownloaderBanner
 }
 
-$transcribing = $false
+$summaryLog = $null
 try {
     $firstRun = $true
     do {
@@ -3509,15 +3819,27 @@ try {
                     Get-DefaultDownloadPath
                 }
             }
+            $newParent = if ($interactive -and -not $hasOutputOverride) { $setup.NewParent }
+            $reuseLibrary = -not $hasOutputOverride -and -not $newParent -and ($interactive -or $savedFolder)
+            if ($reuseLibrary -and -not (Test-DownloadFolderAvailable -Folder $OutputPath)) {
+                throw 'The saved library is unavailable. Reconnect it or choose a new folder.'
+            }
+            $reserved = @($PSCommandPath, [IO.Path]::ChangeExtension($PSCommandPath, '.cmd'), $settingsFile, $UrlFile, $OutputPath)
+            if ($DownloadArchive) {
+                Assert-DownloadTextPath -Path $DownloadArchive -Reserved $reserved
+            }
             if ($Log -or $LogPath) {
                 if (-not $LogPath) {
-                    $logFile = 'logs\download-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
-                    $LogPath = Join-Path -Path $OutputPath -ChildPath $logFile
+                    if (-not $localData) {
+                        throw 'Local application data is unavailable. Supply -LogPath to choose a log file.'
+                    }
+                    $logFile = 'download-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+                    $LogPath = [IO.Path]::Combine($localData, 'YTWSB', 'logs', $logFile)
                 }
-                $logDirectory = Split-Path -Parent -Path $LogPath
-                $null = [IO.Directory]::CreateDirectory($logDirectory)
-                Start-Transcript -LiteralPath $LogPath -Append | Out-Null
-                $transcribing = $true
+                Assert-DownloadTextPath -Path $LogPath -Reserved ($reserved + $DownloadArchive)
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($LogPath))
+                $summaryLog = $LogPath
+                Write-DownloadLog -Message 'Session started'
             }
             # Discover the refreshed tools after startup maintenance; only package changes run elevated.
             $ytDlp = Get-ToolPath -Name 'yt-dlp.exe'
@@ -3544,10 +3866,17 @@ try {
             if (-not $runtime) {
                 throw 'YouTube support requires a supported JavaScript runtime on PATH: Deno (recommended), Node.js, QuickJS or Bun.'
             }
-            try {
-                $null = [IO.Directory]::CreateDirectory($OutputPath)
-            } catch {
-                throw "Cannot create the download folder '$OutputPath'. Choose another location or supply -OutputPath. $($_.Exception.Message)"
+            if ($newParent -and -not [IO.Directory]::Exists($newParent)) {
+                throw 'The selected folder is no longer available. Reconnect it or choose a new folder.'
+            }
+            if (-not $reuseLibrary) {
+                try {
+                    $null = [IO.Directory]::CreateDirectory($OutputPath)
+                } catch {
+                    throw "Cannot create the download folder '$OutputPath'. Choose another location or supply -OutputPath. $($_.Exception.Message)"
+                }
+            } elseif (-not (Test-DownloadFolderAvailable -Folder $OutputPath)) {
+                throw 'The saved library is unavailable. Reconnect it or choose a new folder.'
             }
             if ($interactive -and -not $hasOutputOverride -and $OutputPath -cne $savedFolder) {
                 try {
@@ -3603,7 +3932,6 @@ try {
             Write-UiLine -Text 'YTWSB stopped.' -Colour Yellow
             exit 130
         }
-        Write-UiLine -Text "Download completed: $OutputPath" -Colour Green
         if (-not $interactive) {
             break
         }
@@ -3611,9 +3939,8 @@ try {
             break
         }
     } while ($true)
-} finally {
-    if ($transcribing) {
-        Stop-Transcript | Out-Null
-    }
+} catch {
+    Write-DownloadLog -Message 'Session failed'
+    throw
 }
 

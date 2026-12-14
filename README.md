@@ -18,7 +18,8 @@ Choose a download folder on the first run. YTWSB remembers it and offers the sav
 
 - `-OutputPath` sets the download folder for one run.
 - `-Verbose` shows detailed yt-dlp output.
-- `-Log` saves a transcript. Combine it with `-Verbose` to include the detailed output.
+- `-Log` saves a short session summary in `%LOCALAPPDATA%\YTWSB\logs`. URLs, command lines and personal paths stay out of the log, including with `-Verbose`.
+- `-LogPath` writes the same summary to a file you choose.
 
 Use the script directly when supplying URLs, IDs, handles or other parameters. This command lists all available options.
 
@@ -28,6 +29,16 @@ Get-Help .\YTWSB.ps1 -Full
 
 - During a download, press **Ctrl+C** and choose **Y** to stop or **N** to continue.
 - Press **Q** to exit from a menu.
+
+## How files are saved
+
+YTWSB uses the saved library only while that folder exists. If a drive or share goes missing, reconnect it or select **New location**.
+
+Each download runs in a temporary folder on the selected drive. YTWSB ignores external yt-dlp configuration, stops on missing fragments and uses FFprobe to check the format and read the media packets before saving. Existing files are kept. Silent videos have a `[silent]` suffix and duplicate names get a number such as `(2)`. **Best available** ranks resolution before container.
+
+`-DownloadArchive` skips IDs already recorded in the file you supply. Use a different archive for each format or set of cuts you want to keep. Keep the archive and log in separate UTF-8 text files. YTWSB reserves write access to the archive during the download. If a file is saved but the archive update fails, check its entry before retrying to avoid duplicates.
+
+Use `-SponsorBlock none -MarkSponsorBlock` to mark the default categories as chapters without cutting them. A failed SponsorBlock request leaves that item available for retry. Successful items in the same batch are still saved. Check any entries created by older versions separately.
 
 ## Dependencies
 
