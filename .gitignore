@@ -1,0 +1,13 @@
+# Local releases and dependency or download state
+/dist/
+/YTWSB-v*-Windows.zip
+/SHA256SUMS
+.env
+.env.*
+download-folder.txt
+download-*.log
+ytwsb-restart-*.clixml
+.ytwsb-*/
+*.part
+*.ytdl
+*.info.json

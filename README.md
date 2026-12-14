@@ -8,6 +8,8 @@ YTWSB downloads YouTube videos, playlists and channels on Windows. It offers Spo
 
 ## Run YTWSB
 
+Download the Windows ZIP from the [latest release](https://github.com/cantwalkwontrun/YTWSB/releases/latest). [Check the download](SECURITY.md#verify-a-download), then extract the whole ZIP to a folder you control.
+
 Keep `YTWSB.ps1` and `YTWSB.cmd` together. Open the launcher for the interactive menu, or run the script from Windows PowerShell 5.1 or PowerShell 7.
 
 ```powershell
